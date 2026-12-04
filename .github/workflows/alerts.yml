@@ -1,1 +1,26 @@
--
+name: SMC alerts
+on:
+  schedule:
+    - cron: '3,18,33,48 * * * *'
+  workflow_dispatch:
+concurrency: smc-alerts
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache/restore@v5
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+      - run: node alert.js
+        env:
+          TD_KEY: ${{ secrets.TD_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' }}
+      - uses: actions/cache/save@v5
+        if: always() && hashFiles('state.json') != ''
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
