@@ -1,0 +1,61 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nimsfx SMC Analyzer</title>
+<style>body{margin:0;background:#0E1729;color:#EEF3FB;font:16px system-ui,sans-serif}main{max-width:520px;margin:auto;padding:18px;display:flex;flex-direction:column;gap:12px}h1{margin:0;font-size:24px}section{background:#142038;border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:10px}label{font-size:13px;color:#B8C6DC;display:flex;flex-direction:column;gap:4px}input,select,textarea,button{min-height:44px;box-sizing:border-box;width:100%;border-radius:10px;border:1px solid #2A3A58;background:#0B1220;color:#EEF3FB;padding:8px 12px;font:inherit}button{background:#4FD1C5;color:#06231F;font-weight:700;cursor:pointer}button:disabled{opacity:.5}#sig{font-size:30px;font-weight:800}ul{margin:0;padding:0;list-style:none;line-height:1.8}small{color:#B8C6DC;line-height:1.5}canvas{width:100%;background:#0B1220;border-radius:10px}summary{cursor:pointer;min-height:32px}</style></head><body><main>
+<h1>Nimsfx SMC Analyzer</h1>
+<section><label>Market<select id="sym"><option>XAU/USD</option><option>EUR/USD</option><option>BTC/USD</option></select></label>
+<label>Twelve Data API key<input id="key" type="password" autocomplete="off"></label>
+<label>Risk per trade (USD)<input id="risk" type="number" value="75" min="0"></label>
+<button id="live">Analyse live market</button>
+<details><summary>No key? Paste 15M candles</summary><label>time,open,high,low,close (UTC), several weeks of data<textarea id="csv" rows="5"></textarea></label><button id="paste">Analyse pasted candles</button></details></section>
+<section aria-live="polite"><div id="sig">No analysis yet</div><div id="why"></div><div id="lv"></div><ul id="ck"></ul><canvas id="cv" width="640" height="320" aria-label="15 minute candle chart"></canvas><small id="stamp"></small></section>
+<small>Rule-based output for education, not financial advice. It ignores news, spread and volume profile, and has not been backtested. No order is placed.</small>
+</main><script>
+// SMC rules engine. Candles: {t,o,h,l,c}, oldest first, CLOSED candles only.
+const STEP={'15min':9e5,'1h':36e5,'4h':144e5};
+function swings(c,n=2){const hi=[],lo=[];for(let i=n;i<c.length-n;i++){let H=true,L=true;for(let k=1;k<=n;k++){if(!(c[i].h>c[i-k].h&&c[i].h>=c[i+k].h))H=false;if(!(c[i].l<c[i-k].l&&c[i].l<=c[i+k].l))L=false;}if(H)hi.push({i,p:c[i].h,k:i+n});if(L)lo.push({i,p:c[i].l,k:i+n});}return{hi,lo};}
+// bias = direction of the latest close beyond a confirmed swing (break of structure)
+function bias(c){const s=swings(c);let d=0,uh=new Set(),ul=new Set();for(let i=0;i<c.length;i++){for(const x of s.hi)if(x.k<i&&!uh.has(x.i)&&c[i].c>x.p){d=1;uh.add(x.i);}for(const x of s.lo)if(x.k<i&&!ul.has(x.i)&&c[i].c<x.p){d=-1;ul.add(x.i);}}return d;}
+function atr(c,end,n=14){let s=0,m=0;for(let i=Math.max(1,end-n);i<end;i++){s+=Math.max(c[i].h-c[i].l,Math.abs(c[i].h-c[i-1].c),Math.abs(c[i].l-c[i-1].c));m++;}return m?s/m:0;}
+const flip=c=>c.map(x=>({t:x.t,o:-x.o,h:-x.l,l:-x.h,c:-x.c}));
+// long-side setup finder (shorts are found on mirrored prices)
+function findLong(c,minRR){const s=swings(c),N=c.length;let best={stage:0};
+ const up=(o)=>{if(o.stage>best.stage)best=o;};
+ for(let j=N-1;j>=Math.max(20,N-32);j--){
+  const L=s.lo.filter(x=>x.k<j&&c[j].l<x.p&&c[j].c>x.p&&c.slice(x.i+1,j).every(b=>b.l>=x.p)).pop();if(!L)continue;
+  const ext=c[j].l;up({stage:1,swept:L.p});
+  const H=s.hi.filter(x=>x.k<=j&&x.i<j).pop();if(!H)continue;
+  let m=-1;for(let i=j+1;i<Math.min(N,j+13);i++){if(c[i].l<ext)break;if(c[i].c>H.p){m=i;break;}}if(m<0)continue;up({stage:2,swept:L.p,mss:H.p});
+  let g=null;for(let i=Math.max(j+2,2);i<=Math.min(N-1,m+1);i++){const mid=c[i-1];if(c[i].l>c[i-2].h&&mid.c-mid.o>1.2*atr(c,i-1))g={i,bot:c[i-2].h,top:c[i].l};}
+  if(!g)continue;up({stage:3,swept:L.p,mss:H.p,fvg:g});
+  const entry=(g.top+g.bot)/2,a=atr(c,N),stop=ext-0.1*a,risk=entry-stop;
+  const tg=s.hi.filter(x=>x.p>=entry+minRR*risk&&c.slice(x.i+1).every(b=>b.h<x.p)).map(x=>x.p).sort((p,q)=>p-q)[0];
+  if(tg===undefined)continue;
+  const after=c.slice(Math.max(g.i,m)+1);
+  if(after.some(b=>b.l<=entry))continue; // already tapped or invalidated: never re-issue
+  if(after.some(b=>b.h>=tg))continue;
+  return{stage:4,swept:L.p,mss:H.p,fvg:g,entry,stop,target:tg,rr:(tg-entry)/risk,age:N-1-j};
+ }
+ return best;}
+function analyse(m15,h1,h4,minRR=2){
+ if(m15.length<60||h1.length<20||h4.length<20)return{signal:'WAIT',reason:'Not enough candles (need 60+ on 15M and 20+ on 1H and 4H).',checks:[]};
+ const b4=bias(h4),b1=bias(h1),dir=b4===b1?b4:0,nm=d=>d>0?'bullish':d<0?'bearish':'unclear';
+ let r={stage:0};if(dir){r=findLong(dir>0?m15:flip(m15),minRR);if(dir<0){for(const k of['swept','mss','entry','stop','target'])if(r[k]!==undefined)r[k]=-r[k];if(r.fvg)r.fvg={i:r.fvg.i,bot:-r.fvg.top,top:-r.fvg.bot};}}
+ const checks=[['4H structure: '+nm(b4),b4!==0],['1H structure: '+nm(b1)+(dir?' (aligned)':''),!!dir],['15M liquidity sweep',r.stage>=1],['Market structure shift',r.stage>=2],['Displacement leaving a fair value gap',r.stage>=3],['Untapped entry with '+minRR+'R+ to opposing liquidity',r.stage>=4]];
+ if(r.stage<4)return{signal:'WAIT',reason:!dir?'4H and 1H do not agree.':'Waiting for: '+checks.find(x=>!x[1])[0]+'.',checks,levels:r};
+ return{signal:dir>0?'BUY LIMIT':'SELL LIMIT',reason:'All rules met. Setup is '+r.age+' candles old.',checks,levels:r};}
+function resample(c,ms){const o=[];for(const x of c){const t=Math.floor(x.t/ms)*ms,l=o[o.length-1];if(l&&l.t===t){l.h=Math.max(l.h,x.h);l.l=Math.min(l.l,x.l);l.c=x.c;l.n++;}else o.push({t,o:x.o,h:x.h,l:x.l,c:x.c,n:1});}const last=c[c.length-1];if(o.length&&last&&o[o.length-1].t+ms>last.t+9e5)o.pop();return o;}
+function parseCSV(s){const out=[];for(const line of s.trim().split(/\n/)){const f=line.trim().split(/[,;\t]/);if(f.length<5)continue;let d=f[0],k=1;if(/^\d{1,2}:\d{2}/.test(f[1])){d+=' '+f[1];k=2;}d=d.replace(/^(\d{4})\.(\d\d)\.(\d\d)/,'$1-$2-$3').replace(' ','T');if(!/Z|[+-]\d\d:\d\d$/.test(d)&&d.includes('T'))d+='Z';const t=Date.parse(d),v=f.slice(k,k+4).map(Number);if(isNaN(t)||v.some(n=>!isFinite(n)))continue;out.push({t,o:v[0],h:v[1],l:v[2],c:v[3]});}return out.sort((a,b)=>a.t-b.t);}
+if(typeof module!=='undefined')module.exports={analyse,findLong,bias,resample,parseCSV,swings,flip,STEP};
+
+const $=i=>document.getElementById(i);
+try{$('key').value=localStorage.getItem('tdkey')||''}catch(e){}
+function clear(msg){$('sig').textContent=msg;$('why').textContent=$('lv').textContent=$('stamp').textContent='';$('ck').innerHTML='';$('cv').getContext('2d').clearRect(0,0,640,320)}
+async function get(sym,iv,key){const r=await fetch('https://api.twelvedata.com/time_series?symbol='+encodeURIComponent(sym)+'&interval='+iv+'&outputsize=300&timezone=UTC&apikey='+encodeURIComponent(key));const j=await r.json();if(!j.values)throw new Error(j.message||'No data returned');const now=Date.now();return j.values.map(v=>({t:Date.parse(v.datetime.replace(' ','T')+'Z'),o:+v.open,h:+v.high,l:+v.low,c:+v.close})).reverse().filter(x=>x.t+STEP[iv]<=now)}
+function show(sym,m15,h1,h4){const r=analyse(m15,h1,h4),d=sym==='EUR/USD'?5:2,L=r.levels||{};$('sig').textContent=r.signal;$('sig').style.color=r.signal[0]==='B'?'#4FD1C5':r.signal[0]==='S'?'#F59E6B':'#EEF3FB';$('why').textContent=r.reason;$('lv').innerHTML='';
+if(r.signal!=='WAIT'){const risk=+$('risk').value||0,dist=Math.abs(L.entry-L.stop),per=sym==='XAU/USD'?100:sym==='EUR/USD'?100000:1,lots=Math.floor(risk/(dist*per)*100+1e-9)/100;[['Entry',L.entry.toFixed(d)],['Stop',L.stop.toFixed(d)],['Target',L.target.toFixed(d)],['Reward to risk',L.rr.toFixed(1)+' : 1'],['Size',lots>0?lots.toFixed(2)+' lots (check contract size)':'Too small for this risk']].forEach(([a,b])=>{const e=document.createElement('div');e.textContent=a+': '+b;$('lv').appendChild(e)})}
+$('ck').innerHTML='';r.checks.forEach(([t,ok])=>{const e=document.createElement('li');e.textContent=(ok?'✓ ':'✗ ')+t;$('ck').appendChild(e)});
+const last=m15[m15.length-1];$('stamp').textContent=last?'Last closed 15M candle opened '+new Date(last.t).toLocaleString()+(Date.now()-last.t>36e5?'. DATA IS NOT CURRENT: do not trade from this.':''):'';draw(m15.slice(-90),r)}
+function draw(c,r){const x=$('cv').getContext('2d');x.clearRect(0,0,640,320);if(!c.length)return;const L=r.levels||{},lv=r.signal==='WAIT'?[]:[[L.entry,'#EEF3FB'],[L.stop,'#F59E6B'],[L.target,'#4FD1C5']],all=c.flatMap(b=>[b.h,b.l]).concat(lv.map(v=>v[0])),mx=Math.max(...all),mn=Math.min(...all),y=p=>10+(mx-p)/((mx-mn)||1)*300;c.forEach((b,i)=>{const px=5+i*7;x.fillStyle=x.strokeStyle=b.c>=b.o?'#4FD1C5':'#F59E6B';x.beginPath();x.moveTo(px+2.5,y(b.h));x.lineTo(px+2.5,y(b.l));x.stroke();x.fillRect(px,y(Math.max(b.o,b.c)),5,Math.max(1,Math.abs(y(b.o)-y(b.c))))});lv.forEach(([p,col])=>{x.strokeStyle=col;x.setLineDash([6,4]);x.beginPath();x.moveTo(0,y(p));x.lineTo(640,y(p));x.stroke();x.setLineDash([])})}
+$('live').onclick=async()=>{const k=$('key').value.trim(),s=$('sym').value;if(!k){clear('Enter your API key');return}try{localStorage.setItem('tdkey',k)}catch(e){}$('live').disabled=true;clear('Analysing…');try{const[a,b,c]=await Promise.all(['15min','1h','4h'].map(i=>get(s,i,k)));show(s,a,b,c)}catch(e){clear('Could not load data');$('why').textContent=e.message}$('live').disabled=false};
+$('paste').onclick=()=>{const c=parseCSV($('csv').value);if(!c.length){clear('No candles read');return}show($('sym').value,c,resample(c,36e5),resample(c,144e5))};
+$('sym').onchange=()=>clear('No analysis yet');
+</script></body></html>
